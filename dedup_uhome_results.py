@@ -5,10 +5,13 @@ For every <experiment>/<seed>/res/<route>_res.json that exists in both trees
 with different scores (DS = score_composed, RC = score_route, as in
 tools/f2d_result_parser.py):
 
-  * shome strictly higher in BOTH DS and RC -> move the shome route
-    (res + err/out logs + viz/<route> + debug/<route>) into
-    <shome>/<exp>/<seed>/removed/<route>[_N]/  (same layout as classify_results.py)
-  * uhome higher (or mixed / tie)            -> nothing is touched
+  * uhome higher -> move the shome route (res + err/out logs + viz/<route> +
+    debug/<route>) into <shome>/<exp>/<seed>/removed/<route>[_N]/
+    (same layout as classify_results.py), so the uhome run can replace it.
+    Also applied when the shome result is unreadable / failed setup.
+  * shome higher, or mixed -> nothing is touched
+
+"Higher" = >= on both DS and RC and strictly > on at least one.
 
 A table of all duplicates with differing scores is written to
 <uhome>/duplicate_results.{md,csv}.
@@ -21,6 +24,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -51,10 +55,13 @@ def read_scores(path: Path) -> tuple[float, float] | None:
     return float(ds), float(rc)
 
 
-def move_route(base_dir: Path, route: str, apply: bool) -> None:
+def move_route(base_dir: Path, route: str, apply: bool) -> str:
     """Move <route> artifacts into base_dir/removed/<route>[_N]/ (classify_results.py layout).
 
     Only looks at the fixed locations (no recursive search, which is very slow on viz/).
+    All-or-nothing: if any item cannot be renamed (permissions), nothing is moved.
+    Uses os.rename (same filesystem), never a copy+delete fallback.
+    Returns the action string recorded in the table.
     """
     items: list[tuple[Path, str]] = []
     for sub, name in [("res", f"{route}_res.json"), ("err", f"{route}_err.log"),
@@ -68,20 +75,36 @@ def move_route(base_dir: Path, route: str, apply: bool) -> None:
         if p.is_dir():
             items.append((p, sub))
 
-    target = find_unique_removed_dir(base_dir / "removed", route)
+    removed_root = base_dir / "removed"
+    need_write = [removed_root if removed_root.exists() else base_dir]
+    need_write += sorted({p.parent for p, _ in items})
+    # Moving a directory to a new parent also needs write access on the directory itself ("..").
+    need_write += [p for p, _ in items if p.is_dir()]
+    denied = [d for d in need_write if not os.access(d, os.W_OK)]
+    if denied:
+        owner = denied[0].owner()
+        print(f"[Skip] {base_dir} '{route}': no write permission on {denied[0]} (owner {owner})")
+        return f"skipped: no permission (owner {owner})"
+
+    target = find_unique_removed_dir(removed_root, route)
     rel = lambda p: p.relative_to(base_dir)  # noqa: E731
     if not apply:
         print(f"[Dry-run] {base_dir} '{route}' -> {rel(target)}/: "
               + ", ".join(str(rel(p)) for p, _ in items))
-        return
+        return "move shome -> removed (dry-run)"
     target.mkdir(parents=True, exist_ok=True)
     for p, name in items:
-        shutil.move(str(p), str(target / name))
+        os.rename(p, target / name)
     print(f"[Remove] {base_dir} '{route}' -> {rel(target)}/ ({', '.join(n for _, n in items)})")
+    return f"moved shome -> {rel(target)}"
 
 
 def fmt(x: float | None) -> str:
     return "N/A" if x is None else f"{x:.2f}"
+
+
+COLS = ["experiment", "seed", "route_id", "shome_DS", "shome_RC",
+        "uhome_DS", "uhome_RC", "higher", "action"]
 
 
 def main() -> None:
@@ -96,8 +119,8 @@ def main() -> None:
     shome, uhome = args.shome.resolve(), args.uhome.resolve()
     table_base = args.table or (uhome / "duplicate_results")
 
-    rows = []
-    to_move: list[tuple[Path, str]] = []
+    rows: dict[tuple[str, str, str], dict] = {}
+    to_move: list[tuple[tuple[str, str, str], Path, str]] = []
     n_dup = 0
 
     for u_res in sorted(uhome.glob("*/*/res")):
@@ -118,9 +141,10 @@ def main() -> None:
                 continue  # identical scores (or both unreadable) -> not listed
 
             if s_sc is not None and u_sc is not None:
-                if s_sc[0] > u_sc[0] and s_sc[1] > u_sc[1]:
+                # s_sc != u_sc here, so ">= on both" implies strictly higher on one.
+                if s_sc[0] >= u_sc[0] and s_sc[1] >= u_sc[1]:
                     higher = "shome"
-                elif u_sc[0] > s_sc[0] and u_sc[1] > s_sc[1]:
+                elif u_sc[0] >= s_sc[0] and u_sc[1] >= s_sc[1]:
                     higher = "uhome"
                 else:
                     higher = "mixed"
@@ -129,50 +153,58 @@ def main() -> None:
             else:
                 higher = "uhome (shome unreadable)"
 
-            action = "move shome -> removed" if higher == "shome" else "none"
-            if higher == "shome":
-                to_move.append((s_base, route))
-
-            rows.append({
+            key = (exp, seed, route)
+            rows[key] = {
                 "experiment": exp, "seed": seed, "route_id": route,
                 "shome_DS": fmt(s_sc and s_sc[0]), "shome_RC": fmt(s_sc and s_sc[1]),
                 "uhome_DS": fmt(u_sc and u_sc[0]), "uhome_RC": fmt(u_sc and u_sc[1]),
-                "higher": higher, "action": action,
-            })
-
-    # ---- write table ----
-    cols = ["experiment", "seed", "route_id", "shome_DS", "shome_RC",
-            "uhome_DS", "uhome_RC", "higher", "action"]
-    with open(f"{table_base}.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=cols)
-        w.writeheader()
-        w.writerows(rows)
-
-    counts = {}
-    for r in rows:
-        counts[r["higher"]] = counts.get(r["higher"], 0) + 1
-    with open(f"{table_base}.md", "w", encoding="utf-8") as f:
-        f.write("# Duplicate results with different scores (shome vs uhome)\n\n")
-        f.write(f"- shome: `{shome}`\n- uhome: `{uhome}`\n")
-        f.write("- DS = score_composed, RC = score_route (records[0].scores)\n")
-        f.write("- `higher` requires BOTH DS and RC strictly higher; otherwise `mixed`\n\n")
-        f.write(f"Duplicated routes: {n_dup}, with different scores: {len(rows)} "
-                f"({', '.join(f'{k}: {v}' for k, v in sorted(counts.items()))})\n\n")
-        f.write("| " + " | ".join(cols) + " |\n")
-        f.write("|" + "---|" * len(cols) + "\n")
-        for r in rows:
-            f.write("| " + " | ".join(str(r[c]) for c in cols) + " |\n")
-
-    print(f"Duplicated routes: {n_dup}; differing scores: {len(rows)}; {counts}")
-    print(f"Table written to {table_base}.md / .csv")
+                "higher": higher, "action": "none",
+            }
+            if higher.startswith("uhome"):
+                to_move.append((key, s_base, route))
 
     # ---- move ----
-    if not to_move:
-        print("Nothing to move.")
-        return
-    print(f"--- {'Moving' if args.apply else '[Dry-run] would move'} {len(to_move)} shome routes ---")
-    for base_dir, route in to_move:
-        move_route(base_dir, route, args.apply)
+    if to_move:
+        print(f"--- {'Moving' if args.apply else '[Dry-run] would move'} {len(to_move)} shome routes ---")
+    for key, base_dir, route in to_move:
+        rows[key]["action"] = move_route(base_dir, route, args.apply)
+
+    # ---- merge rows moved by earlier runs (no longer duplicates, but keep them listed) ----
+    csv_path = Path(f"{table_base}.csv")
+    if csv_path.is_file():
+        with csv_path.open(encoding="utf-8") as f:
+            for old in csv.DictReader(f):
+                key = (old["experiment"], old["seed"], old["route_id"])
+                if key not in rows and old.get("action", "").startswith("moved"):
+                    rows[key] = old
+    table = [rows[k] for k in sorted(rows)]
+
+    # ---- write table ----
+    if args.apply or not csv_path.is_file():
+        with csv_path.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=COLS)
+            w.writeheader()
+            w.writerows(table)
+        counts: dict[str, int] = {}
+        for r in table:
+            counts[r["higher"]] = counts.get(r["higher"], 0) + 1
+        with open(f"{table_base}.md", "w", encoding="utf-8") as f:
+            f.write("# Duplicate results with different scores (shome vs uhome)\n\n")
+            f.write(f"- shome: `{shome}`\n- uhome: `{uhome}`\n")
+            f.write("- DS = score_composed, RC = score_route (records[0].scores, as in tools/f2d_result_parser.py)\n")
+            f.write("- `higher`: >= on both DS and RC and > on at least one; otherwise `mixed`\n")
+            f.write("- action: uhome higher -> shome run (res/err/out/viz) moved to "
+                    "`<shome>/<exp>/<seed>/removed/<route>/`; shome higher / mixed -> nothing\n\n")
+            f.write(f"Routes with different scores: {len(table)} "
+                    f"({', '.join(f'{k}: {v}' for k, v in sorted(counts.items()))})\n\n")
+            f.write("| " + " | ".join(COLS) + " |\n")
+            f.write("|" + "---|" * len(COLS) + "\n")
+            for r in table:
+                f.write("| " + " | ".join(str(r[c]) for c in COLS) + " |\n")
+        print(f"Table written to {table_base}.md / .csv ({len(table)} rows)")
+    else:
+        print("Dry run: existing table left unchanged.")
+    print(f"Current duplicated routes: {n_dup}; differing scores now: {len(rows)}")
     if not args.apply:
         print("Dry run only. Re-run with --apply to move files.")
 
