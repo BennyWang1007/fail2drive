@@ -103,6 +103,62 @@ def fmt(x: float | None) -> str:
     return "N/A" if x is None else f"{x:.2f}"
 
 
+def copy_missing(shome: Path, uhome: Path, apply: bool) -> None:
+    """Copy uhome results into shome where shome lacks a valid (readable) result.
+
+    Only seed dirs that already exist in shome are filled. Unreadable uhome results
+    are never copied. A shome res that exists but is unreadable is moved to removed/ first.
+    """
+    copied: list[dict] = []
+    skipped_seeds = []
+    for u_res in sorted(uhome.glob("*/*/res")):
+        u_base = u_res.parent
+        exp, seed = u_base.parent.name, u_base.name
+        s_base = shome / exp / seed
+        if not (s_base / "res").is_dir():
+            skipped_seeds.append(f"{exp}/{seed}")
+            continue
+        for u_file in sorted(u_res.glob("*_res.json")):
+            route = u_file.name.removesuffix("_res.json")
+            u_sc = read_scores(u_file)
+            if u_sc is None:
+                continue
+            s_file = s_base / "res" / u_file.name
+            if s_file.is_file() and read_scores(s_file) is not None:
+                continue
+            files = [(u_file, s_base / "res" / u_file.name)]
+            for sub, name in [("err", f"{route}_err.log"), ("out", f"{route}_out.log")]:
+                if (u_base / sub / name).is_file():
+                    files.append((u_base / sub / name, s_base / sub / name))
+            note = "shome unreadable -> removed" if s_file.is_file() else "shome missing"
+            if apply:
+                if s_file.is_file():
+                    move_route(s_base, route, True)
+                for src, dst in files:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            print(f"[{'Copy' if apply else 'Dry-run copy'}] {exp}/{seed} {route} ({note}; "
+                  f"DS={u_sc[0]:.2f} RC={u_sc[1]:.2f}; {', '.join(d.parent.name for _, d in files)})")
+            copied.append({"experiment": exp, "seed": seed, "route_id": route,
+                           "uhome_DS": fmt(u_sc[0]), "uhome_RC": fmt(u_sc[1]), "note": note})
+    if skipped_seeds:
+        print("uhome seed dirs not present in shome (not copied):", ", ".join(skipped_seeds))
+    by_seed: dict[str, int] = {}
+    for c in copied:
+        k = f"{c['experiment']}/{c['seed']}"
+        by_seed[k] = by_seed.get(k, 0) + 1
+    print(f"{'Copied' if apply else 'Would copy'} {len(copied)} routes:", by_seed)
+    if apply and copied:
+        log = uhome / "copied_to_shome.csv"
+        new = not log.is_file()
+        with log.open("a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(copied[0]))
+            if new:
+                w.writeheader()
+            w.writerows(copied)
+        print(f"Log appended to {log}")
+
+
 COLS = ["experiment", "seed", "route_id", "shome_DS", "shome_RC",
         "uhome_DS", "uhome_RC", "higher", "action"]
 
@@ -113,8 +169,14 @@ def main() -> None:
     ap.add_argument("--uhome", type=Path, default=DEFAULT_UHOME)
     ap.add_argument("--table", type=Path, default=None,
                     help="Output table path without extension (default: <uhome>/duplicate_results)")
-    ap.add_argument("--apply", action="store_true", help="Actually move files (default: dry run)")
+    ap.add_argument("--apply", action="store_true", help="Actually move/copy files (default: dry run)")
+    ap.add_argument("--copy-missing", action="store_true",
+                    help="Instead of dedup: copy uhome routes (res + err/out logs if present) into shome "
+                         "when shome has no valid result for that route")
     args = ap.parse_args()
+    if args.copy_missing:
+        copy_missing(args.shome.resolve(), args.uhome.resolve(), args.apply)
+        return
 
     shome, uhome = args.shome.resolve(), args.uhome.resolve()
     table_base = args.table or (uhome / "duplicate_results")
